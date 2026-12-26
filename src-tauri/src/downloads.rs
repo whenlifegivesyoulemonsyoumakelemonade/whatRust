@@ -9,7 +9,9 @@
 //! opened, only shown in its folder: the page could press "Open" by itself, and a
 //! file someone sent in a chat must not be one call away from running.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+#[cfg(any(windows, test))]
+use std::collections::VecDeque;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
