@@ -191,16 +191,20 @@
     document.body.appendChild(dialog);
   }
   // React can replace the header when navigating or reconnecting.
-  var switcherObserver = new MutationObserver(mountAccountSwitcher);
-  function watchAccountSwitcher() {
-    if (!document.body) return;
-    switcherObserver.observe(document.body, { childList: true, subtree: true });
-    mountAccountSwitcher();
+  // Windows and single-window mode use integration.js (or the native menu)
+  // instead, so avoid watching all of document.body for a dead no-op callback.
+  if (!window.__WHATRUST_WINDOWS__ && !window.__WHATRUST_SINGLE__) {
+    var switcherObserver = new MutationObserver(mountAccountSwitcher);
+    function watchAccountSwitcher() {
+      if (!document.body) return;
+      switcherObserver.observe(document.body, { childList: true, subtree: true });
+      mountAccountSwitcher();
+    }
+    if (document.body) watchAccountSwitcher();
+    else document.addEventListener("DOMContentLoaded", watchAccountSwitcher, { once: true });
+    var switcherTimer = setInterval(mountAccountSwitcher, 500);
+    setTimeout(function () { clearInterval(switcherTimer); }, 30000);
   }
-  if (document.body) watchAccountSwitcher();
-  else document.addEventListener("DOMContentLoaded", watchAccountSwitcher, { once: true });
-  var switcherTimer = setInterval(mountAccountSwitcher, 500);
-  setTimeout(function () { clearInterval(switcherTimer); }, 30000);
 
   // Native OS toast with short-window de-duplication. WhatsApp can raise the same alert
   // more than once in a burst (a React re-render, or one message surfacing through two
@@ -752,17 +756,23 @@
       var el = document.querySelector("title");
       if (el) new MutationObserver(report).observe(el, opts);
       if (document.head) new MutationObserver(report).observe(document.head, { childList: true, subtree: true, characterData: true });
-      // The chat list is built after load: attach once it exists.
+      // The chat list is built after load: attach once it exists, then slow the
+      // fallback poll since <title>, <head> and #pane-side observers cover updates.
       var paneWatched = false;
+      var unreadTimerFallback = null;
       function watchPane() {
         if (paneWatched) return;
         var pane = document.querySelector("#pane-side");
         if (!pane) return;
         paneWatched = true;
         new MutationObserver(reportSoon).observe(pane, { childList: true, subtree: true, characterData: true, attributes: true, attributeFilter: ["aria-label", "class"] });
+        if (unreadTimerFallback !== null && typeof clearInterval === "function") {
+          clearInterval(unreadTimerFallback);
+          unreadTimerFallback = setInterval(report, 2500);
+        }
       }
+      unreadTimerFallback = setInterval(function () { watchPane(); report(); }, 500);
       watchPane();
-      setInterval(function () { watchPane(); report(); }, 500);
       if (document.addEventListener) document.addEventListener("visibilitychange", report);
       report();
     } catch (e) {}

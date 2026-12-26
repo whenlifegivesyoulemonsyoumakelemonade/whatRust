@@ -3,7 +3,7 @@
   function L(pt, en, tr) { return window.__WR_LANG === "tr" && tr !== undefined ? tr : window.__WR_LANG === "en" ? en : pt; }
   if (!(window.__WHATRUST_WINDOWS__ || window.__WHATRUST_SINGLE__) || location.origin !== "https://web.whatsapp.com") return;
   var state = { accounts: [], current_id: "", native_notifications: false };
-  var misses = 0, host, root, menu, gear, accountButton, accountName, accountBadge, status, lastReport = "", observer, scheduled, resizeObserver, resizeTarget, themeObserver;
+  var misses = 0, host, root, menu, gear, accountButton, accountName, accountBadge, status, lastReport = "", lastStateJson = "", observer, scheduled, resizeObserver, resizeTarget, themeObserver;
   function call(cmd, args) { var t=window.__TAURI__;if(!t||!t.core)return Promise.resolve(null);return t.core.invoke(cmd, args).catch(function () { return null; }); }
   function button(text, fn) { var b=document.createElement("button");b.type="button";b.textContent=text;b.addEventListener("click",function(e){e.stopPropagation();fn();});return b; }
   function openPanel() { if(menu.open)menu.close();call("open_app_panel"); }
@@ -30,7 +30,7 @@
     if(keepFocus){var restore=Array.from(menu.querySelectorAll("button")).find(function(b){return b.dataset.item===focusKey;})||menu.querySelector("button");if(restore)restore.focus();}
   }
   window.__wrRelang=function(){if(accountButton)draw();};
-  window.__whatrustState=function(next){if(!next)return;state=next;window.__whatrustPreferNative=!!next.native_notifications;window.__whatrustNotificationEpoch=next.notification_epoch||0;window.__whatrustLocked=!!next.notifications_locked;draw();};
+  window.__whatrustState=function(next){if(!next)return;var serialized="";try{serialized=JSON.stringify(next);}catch(e){}state=next;window.__whatrustPreferNative=!!next.native_notifications;window.__whatrustNotificationEpoch=next.notification_epoch||0;window.__whatrustLocked=!!next.notifications_locked;if(serialized&&serialized===lastStateJson)return;lastStateJson=serialized;draw();};
   function create(){
     host=document.createElement("span");host.id="__whatrust_controls";host.setAttribute("data-whatrust","controls");
     host.style.cssText="display:inline-flex;align-items:center;flex:0 0 auto;min-width:84px;max-width:200px;margin-inline-start:8px;align-self:center";
@@ -131,7 +131,7 @@
     // Otherwise an unsuitable header causes append/remove retries every 200ms.
     if(observer)observer.takeRecords();
   }
-  function schedule(){if(scheduled)return;scheduled=setTimeout(function(){scheduled=0;mount();},200);}
+  function schedule(){if(scheduled)return;var delay=host&&host.isConnected?600:200;scheduled=setTimeout(function(){scheduled=0;mount();},delay);}
   // Adapter contract: only mounted message IDs/direction and explicit mute state.
   // No React internals, message text, chat names, or contacts are read.
   var cursor=null, chat=null, baseline=0, muteKnown=null, sent=new Set(), lastMenuText="", menuChat=null, menuTime=0;
@@ -170,16 +170,20 @@
   }
   function start(){
     if(!document.body)return;
-    observer=new MutationObserver(function(records){if(records.some(function(r){return !host || !host.contains(r.target);}))schedule();});
+    observer=new MutationObserver(function(records){if(document.hidden)return;if(records.some(function(r){return !host || !host.contains(r.target);}))schedule();});
     observer.observe(document.body,{subtree:true,childList:true,attributes:true,attributeFilter:["data-id","data-muted"]});
-    if(window.ResizeObserver)resizeObserver=new ResizeObserver(schedule);
-    themeObserver=new MutationObserver(schedule);
-    themeObserver.observe(document.documentElement,{attributes:true,attributeFilter:["class","style","data-theme"]});
-    themeObserver.observe(document.body,{attributes:true,attributeFilter:["class","style","data-theme"]});
-    window.addEventListener("resize",mount);
+    if(!window.__WHATRUST_NO_OVERLAY){
+      if(window.ResizeObserver)resizeObserver=new ResizeObserver(schedule);
+      themeObserver=new MutationObserver(schedule);
+      themeObserver.observe(document.documentElement,{attributes:true,attributeFilter:["class","style","data-theme"]});
+      themeObserver.observe(document.body,{attributes:true,attributeFilter:["class","style","data-theme"]});
+      window.addEventListener("resize",mount);
+    }
+    var onVis=function(){if(!document.hidden){call("integration_state").then(window.__whatrustState);schedule();}};
+    document.addEventListener("visibilitychange",onVis);
     mount();call("integration_state").then(window.__whatrustState);
-    setInterval(function(){call("integration_state").then(window.__whatrustState);mount();},10000);
-    window.addEventListener("pagehide",function(){observer.disconnect();if(resizeObserver)resizeObserver.disconnect();themeObserver.disconnect();window.removeEventListener("resize",mount);});
+    var stateTimer=setInterval(function(){if(document.hidden)return;call("integration_state").then(window.__whatrustState);mount();},10000);
+    window.addEventListener("pagehide",function(){clearInterval(stateTimer);observer.disconnect();if(resizeObserver)resizeObserver.disconnect();if(themeObserver)themeObserver.disconnect();window.removeEventListener("resize",mount);document.removeEventListener("visibilitychange",onVis);});
   }
   if(document.body)start();else document.addEventListener("DOMContentLoaded",start,{once:true});
 })();

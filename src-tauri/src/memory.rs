@@ -83,7 +83,7 @@ fn apply(app: &tauri::AppHandle, level: Level) {
     };
     let mut done = 0;
     for (label, view) in app.webviews() {
-        if !label.starts_with("wa-") {
+        if label == "lock" {
             continue;
         }
         let _ = view.with_webview(move |platform| {

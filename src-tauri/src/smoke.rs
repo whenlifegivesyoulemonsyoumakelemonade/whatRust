@@ -119,7 +119,7 @@ pub fn start(app: &AppHandle) {
             // These profiles are isolated from the user's sessions. A logged-out
             // WhatsApp view must still allow opening the local account panel.
             crate::dlog::log("smoke: logged_out_profile_has_management_access");
-            result.push(json!({"test":"logged_out_profile_has_management_access","pass":app.get_webview("shell-main").is_some()&&crate::accounts::startup_account(&f).is_some()}));
+            result.push(json!({"test":"logged_out_profile_has_management_access","pass":app.get_window("main").is_some()&&crate::accounts::startup_account(&f).is_some()}));
             eval(&app, &label, "window.__whatrustSmokeToken='same-live-view'")?;
             crate::sessions::detach(&app, &a.id)?;
             crate::dlog::log("smoke: detach_without_recreate");
@@ -342,6 +342,11 @@ pub fn start(app: &AppHandle) {
                 }
             }
             result.push(json!({"test":"notification_close_with_account_panel_navigation_12_cycles","pass":true}));
+            crate::sessions::open_panel(&app, Some("main")).map_err(|e| e.to_string())?;
+            wait_until(|| {
+                app.get_webview("settings")
+                    .is_some_and(|v| crate::integration::trusted_local(&v))
+            });
             let panel = app.get_webview("settings").ok_or("missing local panel")?;
             crate::dlog::log("smoke: password_validation");
             result.push(json!({"test":"password_validation","pass":tauri::async_runtime::block_on(crate::commands::set_app_lock_password(panel.clone(),app.clone(),"abc".into(),"abc".into())).is_err()&&tauri::async_runtime::block_on(crate::commands::set_app_lock_password(panel.clone(),app.clone(),"test-pass".into(),"mismatch".into())).is_err()}));

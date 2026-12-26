@@ -172,20 +172,6 @@ pub fn initialize(app: &AppHandle, hidden: bool) -> tauri::Result<Window> {
     crate::appicon::set_taskbar_icon(&w, &icon);
     #[cfg(windows)]
     install_menu(app, &w)?;
-    let shell = WebviewBuilder::new("shell-main", WebviewUrl::App("shell.html".into()))
-        .initialization_script(crate::i18n::init_script())
-        .data_directory(app.path().app_data_dir()?.join("management"))
-        .on_navigation(crate::integration::local_url);
-    let shell_view = w.add_child(
-        shell,
-        tauri::LogicalPosition::new(0., 0.),
-        tauri::LogicalSize::new(1100., 800.),
-    )?;
-    prepare_view(&shell_view);
-    #[cfg(target_os = "linux")]
-    pin_shell_height(&shell_view);
-    #[cfg(not(target_os = "linux"))]
-    let _ = shell_view;
     let a = app.clone();
     w.on_window_event(move |event| match event {
         tauri::WindowEvent::Resized(_) | tauri::WindowEvent::ScaleFactorChanged { .. } => {
@@ -222,12 +208,30 @@ pub fn initialize(app: &AppHandle, hidden: bool) -> tauri::Result<Window> {
         }
         _ => {}
     });
-    // #91: the shell child is created at a fixed 1100x800 and only resized by the
-    // handlers above. A maximized/fullscreen size restored by the window-state
-    // plugin lands before they exist, leaving the shell (empty-state card and top
-    // bar) stuck at its initial size in the top-left. Apply the real size now.
+    // Apply the real restored size now (maximized/fullscreen state lands before
+    // the resize handlers exist). `shell-main` is created lazily in layout only
+    // when the picker, empty state, or top bar actually needs it.
     schedule_layout(app, "main");
     Ok(w)
+}
+
+fn ensure_shell(app: &AppHandle, w: &Window) -> tauri::Result<tauri::Webview> {
+    if let Some(v) = app.get_webview("shell-main") {
+        return Ok(v);
+    }
+    let shell = WebviewBuilder::new("shell-main", WebviewUrl::App("shell.html".into()))
+        .initialization_script(crate::i18n::init_script())
+        .data_directory(app.path().app_data_dir()?.join("management"))
+        .on_navigation(crate::integration::local_url);
+    let shell_view = w.add_child(
+        shell,
+        tauri::LogicalPosition::new(0., 0.),
+        tauri::LogicalSize::new(1100., 800.),
+    )?;
+    prepare_view(&shell_view);
+    #[cfg(target_os = "linux")]
+    pin_shell_height(&shell_view);
+    Ok(shell_view)
 }
 
 /// wry's `set_visible(true)` calls `show_all`, a no-op on the `no_show_all`
@@ -479,7 +483,10 @@ fn activate_on_main(app: &AppHandle, label: &str) {
     }
     if let Some(panel) = app.get_webview("settings") {
         if panel.window().label() == parent.label() {
-            set_view_visible(app, &panel, false);
+            forget_view_geometry(app, "settings");
+            if panel.close().is_err() {
+                set_view_visible(app, &panel, false);
+            }
             *crate::lock::guard(&state(app).panel_parent) = None;
         }
     }
@@ -598,13 +605,17 @@ fn layout_on_main(app: &AppHandle, parent: &str) {
     } else {
         0.
     };
+    let offset = (top * scale).round() as u32;
+    let need_shell = parent == "main" && visible && !panel_open && (active.is_none() || offset > 0);
+    if need_shell {
+        let _ = ensure_shell(app, &w);
+    }
     for (label, v) in app.webviews() {
         if v.window().label() != parent {
             continue;
         }
         // Use the current physical client size: no DPI rounding gap, and never
         // mutate the native menu from a resize callback (SetMenu emits WM_SIZE).
-        let offset = (top * scale).round() as u32;
         let is_account = label.starts_with("wa-");
         let y = if is_account { offset } else { 0 };
         let shell = label.starts_with("shell-");
@@ -1015,13 +1026,19 @@ pub fn open_panel(app: &AppHandle, parent: Option<&str>) -> tauri::Result<()> {
 
 pub fn close_panel(app: &AppHandle) {
     *crate::lock::guard(&state(app).panel_parent) = None;
-    if let Some(v) = app.get_webview("settings") {
-        let parent = v.window();
-        set_view_visible(app, &v, false);
-        if let Some(label) = selected(app, parent.label()) {
-            activate(app, &label);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(v) = handle.get_webview("settings") {
+            let parent_label = v.window().label().to_string();
+            forget_view_geometry(&handle, "settings");
+            if v.close().is_err() {
+                set_view_visible(&handle, &v, false);
+            }
+            if let Some(label) = selected(&handle, &parent_label) {
+                activate_on_main(&handle, &label);
+            }
         }
-    }
+    });
 }
 
 pub fn toggle(app: &AppHandle) {
