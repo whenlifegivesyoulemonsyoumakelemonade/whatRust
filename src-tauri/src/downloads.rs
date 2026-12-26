@@ -9,7 +9,7 @@
 //! opened, only shown in its folder: the page could press "Open" by itself, and a
 //! file someone sent in a chat must not be one call away from running.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -27,7 +27,7 @@ struct Inner {
     /// Windows staged destination by URL (issue #151): avoids relying solely on
     /// engine-reported path string matching when a download finishes.
     #[cfg(any(windows, test))]
-    staged: HashMap<String, PathBuf>,
+    staged: HashMap<String, VecDeque<PathBuf>>,
 }
 
 /// How many finished downloads stay openable from their toast.
@@ -59,7 +59,9 @@ impl Downloads {
             .insert(url.to_string(), destination.to_path_buf());
         inner
             .staged
-            .insert(url.to_string(), destination.to_path_buf());
+            .entry(url.to_string())
+            .or_default()
+            .push_back(destination.to_path_buf());
     }
 
     /// Resolve a staged Windows download when `Finished` fires: accepts either an
@@ -70,7 +72,11 @@ impl Downloads {
     pub fn take_staged(&self, url: &str, reported: Option<&Path>) -> Option<PathBuf> {
         let tracked = {
             let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
-            inner.staged.remove(url)
+            let path = inner.staged.get_mut(url).and_then(|q| q.pop_front());
+            if inner.staged.get(url).is_some_and(VecDeque::is_empty) {
+                inner.staged.remove(url);
+            }
+            path
         };
         if let Some(p) = reported.filter(|p| is_staged(p)) {
             return Some(p.to_path_buf());
@@ -114,7 +120,14 @@ impl Downloads {
         let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         inner.requested.remove(url);
         #[cfg(any(windows, test))]
-        inner.staged.remove(url);
+        {
+            if let Some(q) = inner.staged.get_mut(url) {
+                q.pop_front();
+                if q.is_empty() {
+                    inner.staged.remove(url);
+                }
+            }
+        }
     }
 
     pub fn path(&self, id: u64) -> Option<PathBuf> {
@@ -1215,6 +1228,17 @@ mod tests {
             None
         );
 
+        // Concurrent duplicate URLs resolve FIFO without overwriting each other.
+        let dup_1 = stage_destination("dup1.jpg");
+        let dup_2 = stage_destination("dup2.jpg");
+        d.requested_staged("https://cdn.example/same", &dup_1);
+        d.requested_staged("https://cdn.example/same", &dup_2);
+        assert_eq!(d.take_staged("https://cdn.example/same", None), Some(dup_1.clone()));
+        assert_eq!(d.take_staged("https://cdn.example/same", None), Some(dup_2.clone()));
+        assert_eq!(d.take_staged("https://cdn.example/same", None), None);
+
+        discard_staged(&dup_1);
+        discard_staged(&dup_2);
         discard_staged(&staged_a);
         discard_staged(&staged_b);
     }

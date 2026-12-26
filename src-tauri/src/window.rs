@@ -298,13 +298,24 @@ macro_rules! account_webview {
                             ));
                             if success {
                                 if let Some(staged) = staged {
-                                    // Issue #122 / #151: ask where to save only now, off the engine's callback.
+                                    // Issue #122 / #151 / #234: ask where to save off the engine's
+                                    // callback, serialize concurrent album dialogs, and only attach
+                                    // an owner HWND when that window is visible.
                                     let (webview, url, owner) = (
                                         webview.clone(),
                                         url.clone(),
-                                        webview.window().hwnd().ok().map(|h| h.0 as isize),
+                                        if webview.window().is_visible().unwrap_or(false) {
+                                            webview.window().hwnd().ok().map(|h| h.0 as isize)
+                                        } else {
+                                            None
+                                        },
                                     );
                                     std::thread::spawn(move || {
+                                        static SAVE_DIALOG_LOCK: std::sync::Mutex<()> =
+                                            std::sync::Mutex::new(());
+                                        let _dialog_guard = SAVE_DIALOG_LOCK
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
                                         let app = webview.app_handle().clone();
                                         let staged = crate::downloads::add_sniffed_extension(staged);
                                         let chosen = save_staged_download(&app, &staged, owner);
@@ -782,18 +793,46 @@ fn popup_navigation(url: &tauri::Url) -> PopupNav {
 
 /// Open the call pop-out as a real window that shares the opener's WebView2
 /// environment (cookies/session) and gets the same media permissions.
+///
+/// Issue #249: skip `account_webview!` here because its 11 initialization
+/// scripts each wait on `AddScriptToExecuteOnDocumentCreated` inside wry's
+/// nested `NewWindowRequested` dispatcher, and a call pop-out does not need
+/// the main window's shims (and has no remote IPC capability). Also use a fresh
+/// label per popup and deduplicate the opener close hook so reopening never
+/// destroys a live HWND mid-callback or leaks listeners on `main`.
 #[cfg(windows)]
 fn open_call_popup(
     app: &AppHandle,
     opener_label: &str,
     features: tauri::webview::NewWindowFeatures,
 ) -> tauri::Result<WebviewWindow> {
-    let label = format!("callpopup-{opener_label}");
-    if let Some(existing) = app.get_webview_window(&label) {
-        let _ = existing.destroy();
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    static ACTIVE_POPUPS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    static HOOKED_OPENERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+    let id = SEQ.fetch_add(1, Ordering::Relaxed);
+    let label = format!("callpopup-{opener_label}-{id}");
+    let prev_label = {
+        let mut active = ACTIVE_POPUPS
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        active.insert(opener_label.to_string(), label.clone())
+    };
+    if let Some(old) = prev_label {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(w) = handle.get_webview_window(&old) {
+                let _ = w.destroy();
+            }
+        });
     }
-    let popup_label = label.clone();
-    let builder = WebviewWindowBuilder::new(
+
+    let mut builder = WebviewWindowBuilder::new(
         app,
         &label,
         WebviewUrl::External("about:blank".parse().expect("valid url")),
@@ -802,48 +841,79 @@ fn open_call_popup(
     .title("WhatsApp")
     .min_inner_size(320.0, 240.0)
     .inner_size(960.0, 640.0)
+    .user_agent(&user_agent())
+    .background_throttling(BackgroundThrottlingPolicy::Throttle)
+    .zoom_hotkeys_enabled(false)
     .disable_drag_drop_handler();
-    let builder = account_webview!(builder, app, popup_label);
-    // Replaces the macro's `file:` guard, so the decision keeps denying `file:`.
+    if let Some(url) = crate::proxy::webview_url(&crate::settings::load(app)) {
+        builder = builder.proxy_url(url);
+    }
+
     let reached_whatsapp = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let nav_app = app.clone();
     let nav_label = label.clone();
-    let builder = builder.on_navigation(move |url| match popup_navigation(url) {
-        PopupNav::Allow => {
-            if url.as_str() != "about:blank" {
-                reached_whatsapp.store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            true
-        }
-        PopupNav::External => {
-            crate::opener::open_url(&nav_app, url.clone());
-            if !reached_whatsapp.load(std::sync::atomic::Ordering::SeqCst) {
-                let app = nav_app.clone();
-                let label = nav_label.clone();
-                let _ = nav_app.run_on_main_thread(move || {
-                    if let Some(w) = app.get_webview_window(&label) {
-                        let _ = w.destroy();
-                    }
-                });
-            }
-            false
-        }
-        PopupNav::Deny => false,
-    });
-    let win = builder.build()?;
-    crate::appicon::set_taskbar_icon(&win.as_ref().window(), &crate::appicon::current(app));
-    // Close the pop-out together with the opener's window.
-    if let Some(opener) = app.get_webview(opener_label) {
-        let app = app.clone();
-        let popup = label.clone();
-        opener.window().on_window_event(move |event| {
-            if let tauri::WindowEvent::Destroyed = event {
-                if let Some(w) = app.get_webview_window(&popup) {
-                    let _ = w.destroy();
+    let nw_app = app.clone();
+    let nw_opener = opener_label.to_string();
+    let builder = builder
+        .on_navigation(move |url| match popup_navigation(url) {
+            PopupNav::Allow => {
+                if url.as_str() != "about:blank" {
+                    reached_whatsapp.store(true, Ordering::SeqCst);
                 }
+                true
             }
+            PopupNav::External => {
+                crate::opener::open_url(&nav_app, url.clone());
+                if !reached_whatsapp.load(Ordering::SeqCst) {
+                    let app = nav_app.clone();
+                    let label = nav_label.clone();
+                    let _ = nav_app.run_on_main_thread(move || {
+                        if let Some(w) = app.get_webview_window(&label) {
+                            let _ = w.destroy();
+                        }
+                    });
+                }
+                false
+            }
+            PopupNav::Deny => false,
+        })
+        .on_new_window(move |url, _| {
+            route_new_window(&nw_app, &nw_opener, url);
+            tauri::webview::NewWindowResponse::Deny
         });
+
+    crate::dlog::log("call popup: building window");
+    let win = builder.build()?;
+    crate::dlog::log("call popup: window built");
+    crate::appicon::set_taskbar_icon(&win.as_ref().window(), &crate::appicon::current(app));
+
+    // Close the pop-out together with the opener's window (hook once per opener).
+    if let Some(opener) = app.get_webview(opener_label) {
+        let should_hook = HOOKED_OPENERS
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(opener_label.to_string());
+        if should_hook {
+            let app = app.clone();
+            let key = opener_label.to_string();
+            opener.window().on_window_event(move |event| {
+                if let tauri::WindowEvent::Destroyed = event {
+                    let popup = ACTIVE_POPUPS
+                        .get_or_init(|| Mutex::new(HashMap::new()))
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&key);
+                    if let Some(popup) = popup {
+                        if let Some(w) = app.get_webview_window(&popup) {
+                            let _ = w.destroy();
+                        }
+                    }
+                }
+            });
+        }
     }
+
     let handle = app.clone();
     win.as_ref()
         .with_webview(move |platform| enable_popup_media_windows(platform, handle))?;

@@ -474,3 +474,39 @@ test('chains onto existing __wrRelang and updates handle labels live', () => {
   assert.equal(prevCalled, 1);
   assert.match(handle.getAttribute('aria-label'), /Drag to resize/);
 });
+
+test('places handle above page panes with pointer-events enabled and ignores invisible overlays', () => {
+  const ctx = harness({ containerWidth: 1100, railWidth: 64, defaultSideWidth: 360 });
+  const host = ctx.getHost();
+  assert.equal(host.style.zIndex, '999');
+  assert.equal(host.style.pointerEvents, 'auto');
+
+  const ghost = new MockElement('div');
+  ghost.setAttribute('role', 'dialog');
+  ghost._computed = { display: 'block', visibility: 'visible', opacity: '0', pointerEvents: 'auto' };
+  ghost._rectFn = () => makeRect(0, 0, 1100, 800);
+  ctx.overlays.push(ghost);
+  ctx.window.__whatrustSidebarResize.sync();
+  assert.equal(host.hidden, false);
+
+  ghost._computed = { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'none' };
+  ctx.window.__whatrustSidebarResize.sync();
+  assert.equal(host.hidden, false);
+});
+
+test('supports CSS Grid container and sets --wr-grid-cols during drag', () => {
+  const ctx = harness({ containerWidth: 1100, railWidth: 64, defaultSideWidth: 360 });
+  const two = ctx.document.getElementById('two');
+  two._computed = { display: 'grid', visibility: 'visible', direction: 'ltr', position: 'relative' };
+  ctx.window.__whatrustSidebarResize.sync();
+  assert.equal(two.getAttribute('data-wr-grid-container'), '1');
+
+  const handle = ctx.getHandle();
+  handle.dispatch('pointerdown', { pointerType: 'mouse', button: 0, clientX: 424, pointerId: 9 });
+  ctx.window.dispatch('pointermove', { pointerType: 'mouse', buttons: 1, clientX: 484, pointerId: 9 });
+  assert.equal(two.style.getPropertyValue('--wr-grid-cols'), '64px var(--wr-side-width) minmax(0,1fr)');
+  // Released mouse button mid-move commits and cleans up dragging state.
+  ctx.window.dispatch('pointermove', { pointerType: 'mouse', buttons: 0, clientX: 484, pointerId: 9 });
+  assert.equal(ctx.html.getAttribute('data-wr-side-dragging'), null);
+  assert.equal(ctx.store.get('whatrust.sidebarWidth.v1'), '420');
+});

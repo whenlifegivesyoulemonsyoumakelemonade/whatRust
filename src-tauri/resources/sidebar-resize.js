@@ -20,6 +20,7 @@
   var MAIN_ATTR = "data-wr-main-pane";
   var RESIZED_ATTR = "data-wr-side-resized";
   var DRAGGING_ATTR = "data-wr-side-dragging";
+  var GRID_ATTR = "data-wr-grid-container";
 
   // MIN_SIDE_PX >= 260 keeps both the chat list readable and integration.js's
   // header controls (which require >= 260px) mounted without flickering.
@@ -34,13 +35,14 @@
     'html[' + RESIZED_ATTR + '="on"] [' + SIDE_ATTR + '="1"]{flex:0 0 var(--wr-side-width)!important;width:var(--wr-side-width)!important;min-width:var(--wr-side-width)!important;max-width:var(--wr-side-width)!important}',
     'html[' + RESIZED_ATTR + '="on"] [' + SIDE_ATTR + '="1"] #side{max-width:none!important}',
     'html[' + RESIZED_ATTR + '="on"] [' + MAIN_ATTR + '="1"]{flex:1 1 0%!important;min-width:0!important;max-width:none!important}',
+    'html[' + RESIZED_ATTR + '="on"] [' + GRID_ATTR + '="1"]{grid-template-columns:var(--wr-grid-cols)!important}',
     'html[' + DRAGGING_ATTR + '="on"],html[' + DRAGGING_ATTR + '="on"] *{cursor:col-resize!important;user-select:none!important;-webkit-user-select:none!important}'
   ].join("\n");
 
   var HANDLE_CSS = [
-    ":host{position:fixed;width:" + HANDLE_W + "px;z-index:20;touch-action:none;cursor:col-resize;user-select:none;-webkit-user-select:none}",
+    ":host{position:fixed;width:" + HANDLE_W + "px;z-index:999;pointer-events:auto;touch-action:none;cursor:col-resize;user-select:none;-webkit-user-select:none}",
     ":host([hidden]){display:none!important}",
-    ".handle{position:relative;width:100%;height:100%;cursor:col-resize}",
+    ".handle{position:relative;width:100%;height:100%;pointer-events:auto;cursor:col-resize}",
     ".line{position:absolute;top:0;bottom:0;left:1px;width:2px;background:transparent;transition:background-color .12s ease;pointer-events:none}",
     ':host([data-rtl="true"]) .line{left:auto;right:1px}',
     ".handle:hover .line{background:rgba(134,150,160,.55)}",
@@ -51,6 +53,8 @@
   var layout = null;
   var markedSide = null;
   var markedMain = null;
+  var markedGrid = null;
+  var lastLogState = "";
   var styleEl = null;
   var host = null;
   var handle = null;
@@ -119,9 +123,22 @@
       if (host && (ov === host || (typeof host.contains === "function" && host.contains(ov)))) continue;
       var r = rectOf(ov);
       if (!isVisible(ov, r)) continue;
+      var cs = styleOf(ov);
+      if (cs && (cs.pointerEvents === "none" || parseFloat(cs.opacity || "1") === 0)) continue;
       if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
     }
     return false;
+  }
+
+  function logState(state) {
+    if (state === lastLogState) return;
+    lastLogState = state;
+    try {
+      var t = window.__TAURI__;
+      if (t && t.core && typeof t.core.invoke === "function") {
+        t.core.invoke("dlog", { msg: "sidebar-resize: " + state }).catch(function () {});
+      }
+    } catch (e) {}
   }
 
   function findLayout() {
@@ -140,9 +157,10 @@
         pcs.flexDirection !== "column" &&
         pcs.flexDirection !== "column-reverse"
       );
+      var isGrid = !!(pcs && (pcs.display === "grid" || pcs.display === "inline-grid"));
       var r = rectOf(el);
       var pr = rectOf(parent);
-      if (isFlexRow && isVisible(el, r) && r.width >= 160 && r.height >= 200 && pr && pr.width > r.width + 100) {
+      if ((isFlexRow || isGrid) && isVisible(el, r) && r.width >= 160 && r.height >= 200 && pr && pr.width > r.width + 100) {
         var rtl = !!(pcs && pcs.direction === "rtl");
         var best = null;
         var bestGap = Infinity;
@@ -171,7 +189,7 @@
           }
         }
         if (best) {
-          return { container: parent, sideCol: el, mainCol: best, rtl: rtl };
+          return { container: parent, sideCol: el, mainCol: best, rtl: rtl, isGrid: isGrid };
         }
       }
       el = parent;
@@ -240,7 +258,8 @@
       host.setAttribute("data-whatrust", "sidebar-resizer");
       host.hidden = true;
       host.style.position = "fixed";
-      host.style.zIndex = "20";
+      host.style.zIndex = "999";
+      host.style.pointerEvents = "auto";
       host.style.width = HANDLE_W + "px";
       host.style.touchAction = "none";
       host.style.cursor = "col-resize";
@@ -265,7 +284,7 @@
     return true;
   }
 
-  function setMarks(sideCol, mainCol) {
+  function setMarks(sideCol, mainCol, gridContainer) {
     if (markedSide && markedSide !== sideCol) {
       markedSide.removeAttribute(SIDE_ATTR);
       markedSide = null;
@@ -273,6 +292,13 @@
     if (markedMain && markedMain !== mainCol) {
       markedMain.removeAttribute(MAIN_ATTR);
       markedMain = null;
+    }
+    if (markedGrid && markedGrid !== gridContainer) {
+      markedGrid.removeAttribute(GRID_ATTR);
+      if (markedGrid.style && typeof markedGrid.style.removeProperty === "function") {
+        markedGrid.style.removeProperty("--wr-grid-cols");
+      }
+      markedGrid = null;
     }
     if (sideCol) {
       if (sideCol.getAttribute(SIDE_ATTR) !== "1") sideCol.setAttribute(SIDE_ATTR, "1");
@@ -282,6 +308,35 @@
       if (mainCol.getAttribute(MAIN_ATTR) !== "1") mainCol.setAttribute(MAIN_ATTR, "1");
       markedMain = mainCol;
     }
+    if (gridContainer) {
+      if (gridContainer.getAttribute(GRID_ATTR) !== "1") gridContainer.setAttribute(GRID_ATTR, "1");
+      markedGrid = gridContainer;
+    }
+  }
+
+  function applyGridCols(l) {
+    if (!l || !l.isGrid || !l.container || !l.container.style || typeof l.container.style.setProperty !== "function") return;
+    var items = [];
+    var kids = l.container.children || [];
+    for (var i = 0; i < kids.length; i++) {
+      var k = kids[i];
+      if (k === host) continue;
+      var kcs = styleOf(k);
+      if (kcs && (kcs.position === "absolute" || kcs.position === "fixed")) continue;
+      var kr = rectOf(k);
+      if (!isVisible(k, kr)) continue;
+      items.push({ el: k, rect: kr });
+    }
+    items.sort(function (a, b) {
+      return l.rtl ? b.rect.right - a.rect.right : a.rect.left - b.rect.left;
+    });
+    if (items.length < 2) return;
+    var cols = items.map(function (it) {
+      if (it.el === l.sideCol) return "var(--wr-side-width)";
+      if (it.el === l.mainCol) return "minmax(0,1fr)";
+      return Math.round(it.rect.width) + "px";
+    });
+    l.container.style.setProperty("--wr-grid-cols", cols.join(" "));
   }
 
   function applyWidth(px) {
@@ -348,28 +403,32 @@
     layout = findLayout();
     observeLayout(layout);
     if (!layout) {
-      setMarks(null, null);
+      setMarks(null, null, null);
       clearAppliedWidth();
       positionHandle(null);
+      logState("layout=none");
       if (observer && typeof observer.takeRecords === "function") observer.takeRecords();
       return;
     }
-    setMarks(layout.sideCol, layout.mainCol);
+    setMarks(layout.sideCol, layout.mainCol, layout.isGrid ? layout.container : null);
     var b = bounds(layout);
     if (!b) {
       // Narrow window or open drawer leaves too little room: pause override
       // without discarding the user's saved preference.
       clearAppliedWidth();
       positionHandle(null);
+      logState("layout=too-narrow");
       if (observer && typeof observer.takeRecords === "function") observer.takeRecords();
       return;
     }
     if (preferredWidth != null) {
+      applyGridCols(layout);
       applyWidth(clamp(preferredWidth, b.min, b.max));
     } else {
       clearAppliedWidth();
     }
     positionHandle(layout);
+    logState("mounted mode=" + (layout.isGrid ? "grid" : "flex") + " hidden=" + (host ? host.hidden : true));
     if (observer && typeof observer.takeRecords === "function") observer.takeRecords();
   }
 
@@ -387,7 +446,7 @@
     var b = bounds(l);
     if (!l || !b) return;
     layout = l;
-    setMarks(l.sideCol, l.mainCol);
+    setMarks(l.sideCol, l.mainCol, l.isGrid ? l.container : null);
     if (typeof e.preventDefault === "function") e.preventDefault();
     if (typeof e.stopPropagation === "function") e.stopPropagation();
 
@@ -421,6 +480,10 @@
   function onPointerMove(e) {
     if (!dragging || !layout) return;
     if (dragPointerId != null && e.pointerId != null && e.pointerId !== dragPointerId) return;
+    if (e.pointerType === "mouse" && e.buttons === 0) {
+      finishDrag(true);
+      return;
+    }
     var rawDelta = dragRtl ? dragStartX - e.clientX : e.clientX - dragStartX;
     if (!dragMoved && Math.abs(rawDelta) < 2) return;
     var b = bounds(layout);
@@ -428,6 +491,7 @@
     dragMoved = true;
     var next = clamp(Math.round(dragStartWidth + rawDelta), b.min, b.max);
     preferredWidth = next;
+    applyGridCols(layout);
     applyWidth(next);
     positionHandle(layout);
   }

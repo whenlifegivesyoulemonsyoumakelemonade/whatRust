@@ -497,6 +497,37 @@ pub fn start(app: &AppHandle) {
             crate::dlog::log("smoke: disable_clears_hash_and_biometrics");
             result.push(json!({"test":"disable_clears_hash_and_biometrics","pass":crate::applock::load(&app)==crate::applock::AppLockConfig::default()}));
 
+            // Issue #249: verify a call pop-out window.open() completes without
+            // deadlocking the UI loop and keeps both windows responsive.
+            eval(
+                &app,
+                &label,
+                "window.__wrCallPopup=window.open('about:blank','calltest','popup,width=900,height=600');true",
+            )?;
+            let popup_label = {
+                let mut found = None;
+                let _ = wait_until(|| {
+                    found = app
+                        .webview_windows()
+                        .into_keys()
+                        .find(|k| k.starts_with(&format!("callpopup-{label}-")));
+                    found.is_some()
+                });
+                found
+            };
+            let popup_ok = if let Some(popup) = popup_label {
+                let main_alive = eval(&app, &label, "1+1").ok().as_deref() == Some("2");
+                let popup_alive = eval(&app, &popup, "2+2").ok().as_deref() == Some("4");
+                if let Some(w) = app.get_webview_window(&popup) {
+                    let _ = w.destroy();
+                }
+                main_alive && popup_alive
+            } else {
+                false
+            };
+            crate::dlog::log("smoke: call_popup_does_not_deadlock");
+            result.push(json!({"test":"call_popup_does_not_deadlock","pass":popup_ok}));
+
             // Isolated, finite stall validates the diagnostic path itself.
             let (tx, rx) = std::sync::mpsc::channel();
             app.run_on_main_thread(move || {
