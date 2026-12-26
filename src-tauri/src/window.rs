@@ -824,11 +824,19 @@ fn open_call_popup(
         active.insert(opener_label.to_string(), label.clone())
     };
     if let Some(old) = prev_label {
+        // Destroy the previous popup off-stack after `open_call_popup` returns
+        // and wry completes the `NewWindowRequested` deferral: destroying a
+        // live WebView2 popup synchronously before `builder.build()` deadlocks
+        // WebView2 159 inside the next `CreateCoreWebView2Controller` wait.
         let handle = app.clone();
-        let _ = app.run_on_main_thread(move || {
-            if let Some(w) = handle.get_webview_window(&old) {
-                let _ = w.destroy();
-            }
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let inner = handle.clone();
+            let _ = handle.run_on_main_thread(move || {
+                if let Some(w) = inner.get_webview_window(&old) {
+                    let _ = w.destroy();
+                }
+            });
         });
     }
 
