@@ -1233,8 +1233,14 @@ mod tests {
         let dup_2 = stage_destination("dup2.jpg");
         d.requested_staged("https://cdn.example/same", &dup_1);
         d.requested_staged("https://cdn.example/same", &dup_2);
-        assert_eq!(d.take_staged("https://cdn.example/same", None), Some(dup_1.clone()));
-        assert_eq!(d.take_staged("https://cdn.example/same", None), Some(dup_2.clone()));
+        assert_eq!(
+            d.take_staged("https://cdn.example/same", None),
+            Some(dup_1.clone())
+        );
+        assert_eq!(
+            d.take_staged("https://cdn.example/same", None),
+            Some(dup_2.clone())
+        );
         assert_eq!(d.take_staged("https://cdn.example/same", None), None);
 
         discard_staged(&dup_1);
